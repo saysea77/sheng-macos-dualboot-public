@@ -79,9 +79,18 @@ jobs:
           } >> "$GITHUB_PATH"
           echo "CLANG_BIN=$HOME/unixnu-env/bin/" >> "$GITHUB_ENV"
 
-          for t in clang llvm-lib llvm-rc lld-link dtc fdtget fdtput mformat mcopy cmake ninja zstd age ipsw bison pkg-config; do
+          # 5. Symlink Homebrew opt paths expected by hardcoded scripts
+          sudo mkdir -p /usr/local/opt
+          for name in llvm lld llvm@22 lld@22 openssl@3 bison; do
+            if [ ! -e "/usr/local/opt/$name" ]; then
+              sudo ln -s "$HOME/unixnu-env" "/usr/local/opt/$name"
+            fi
+          done
+
+          for t in clang llvm-lib llvm-rc lld-link llvm-objcopy llvm-nm dtc fdtget fdtput mformat mcopy cmake ninja zstd age ipsw bison pkg-config; do
             command -v "$t" || { echo "MISSING: $t" >&2; exit 1; }
           done
+          test -x /usr/local/opt/llvm/bin/llvm-objcopy
       - name: Build boot image and dedicated root image
         id: build
         env:
