@@ -41,12 +41,25 @@ jobs:
         run: |
           set -euo pipefail
           df -h "$RUNNER_TEMP"
-          mkdir -p "$HOME/.local/bin"
+          mkdir -p "$HOME/.local/bin" "$HOME/uefi-toolchain"
 
           # 1. Prebuilt C/C++ toolchain via conda-forge (avoids Homebrew source builds on macos-26-intel)
           curl -fsSL https://micro.mamba.pm/api/micromamba/osx-64/latest | tar -xj -C "$HOME/.local" bin/micromamba
           "$HOME/.local/bin/micromamba" create -y -p "$HOME/unixnu-env" -c conda-forge \
             clang lld llvm-tools cmake ninja glslang shaderc spirv-tools bison pkg-config zstd openssl
+
+          # Keep Xcode's /usr/bin/clang as host compiler; expose only non-conflicting tools in PATH
+          for tool in cmake ninja glslang glslangValidator glslc spirv-as spirv-dis spirv-opt spirv-val \
+                      bison pkg-config pkgconf zstd llvm-objcopy llvm-nm llvm-lib llvm-rc lld-link; do
+            if [ -x "$HOME/unixnu-env/bin/$tool" ]; then
+              ln -sfn "$HOME/unixnu-env/bin/$tool" "$HOME/.local/bin/$tool"
+            fi
+          done
+
+          # Isolated CLANG_BIN for EDK2 CLANGPDB (matches build-macos.sh layout)
+          for tool in clang llvm-lib llvm-rc lld-link; do
+            ln -sfn "$HOME/unixnu-env/bin/$tool" "$HOME/uefi-toolchain/$tool"
+          done
 
           # 2. Prebuilt age & ipsw binaries from GitHub Releases
           curl -fsSL -o /tmp/age.tar.gz https://github.com/FiloSottile/age/releases/download/v1.2.1/age-v1.2.1-darwin-amd64.tar.gz
@@ -62,7 +75,7 @@ jobs:
           if ! command -v rustup >/dev/null 2>&1; then
             curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none
           fi
-          export PATH="$HOME/unixnu-env/bin:$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
+          export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
           rustup toolchain install 1.98.0 --profile minimal --component rust-src
 
           # 4. Small C tools only (fast even if built from source)
@@ -72,13 +85,6 @@ jobs:
             fi
           done
 
-          {
-            echo "$HOME/unixnu-env/bin"
-            echo "$HOME/.local/bin"
-            echo "$HOME/.cargo/bin"
-          } >> "$GITHUB_PATH"
-          echo "CLANG_BIN=$HOME/unixnu-env/bin/" >> "$GITHUB_ENV"
-
           # 5. Symlink Homebrew opt paths expected by hardcoded scripts
           sudo mkdir -p /usr/local/opt
           for name in llvm lld llvm@22 lld@22 openssl@3 bison; do
@@ -87,10 +93,18 @@ jobs:
             fi
           done
 
-          for t in clang llvm-lib llvm-rc lld-link llvm-objcopy llvm-nm dtc fdtget fdtput mformat mcopy cmake ninja zstd age ipsw bison pkg-config; do
+          {
+            echo "$HOME/.local/bin"
+            echo "$HOME/.cargo/bin"
+          } >> "$GITHUB_PATH"
+          echo "CLANG_BIN=$HOME/uefi-toolchain/" >> "$GITHUB_ENV"
+
+          echo "Host clang: $(which clang) ($(clang --version | head -n 1))"
+          for t in llvm-lib llvm-rc lld-link llvm-objcopy llvm-nm dtc fdtget fdtput mformat mcopy cmake ninja zstd age ipsw bison pkg-config; do
             command -v "$t" || { echo "MISSING: $t" >&2; exit 1; }
           done
           test -x /usr/local/opt/llvm/bin/llvm-objcopy
+          test -x "$HOME/uefi-toolchain/clang"
       - name: Build boot image and dedicated root image
         id: build
         env:
@@ -100,6 +114,12 @@ jobs:
           UNIXNU_LAB_PASSWORD: ${{ secrets.UNIXNU_LAB_PASSWORD }}
         run: |
           if ! bash build-macos.sh "$BUILD_WORKSPACE" >"$RUNNER_TEMP/sheng-build.log" 2>&1; then
+            printf '\n=== SUB-LOG TAILS ===\n' >>"$RUNNER_TEMP/sheng-build.log"
+            for f in "$BUILD_WORKSPACE"/UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/logs/*.log; do
+              [ -f "$f" ] || continue
+              printf '\n--- %s ---\n' "$(basename "$f")" >>"$RUNNER_TEMP/sheng-build.log"
+              tail -n 120 "$f" >>"$RUNNER_TEMP/sheng-build.log"
+            done
             printf 'The build failed. The full log will be encrypted for download.\n' >&2
             exit 1
           fi
