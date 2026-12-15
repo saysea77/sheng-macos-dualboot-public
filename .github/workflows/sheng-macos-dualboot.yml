@@ -54,7 +54,7 @@ jobs:
           rm -f /tmp/age.tar.gz
 
           mkdir -p /tmp/ipsw-dl
-          gh release download -R blacktop/ipsw -p '*macOS_x86_64.tar.gz' -D /tmp/ipsw-dl
+          gh release download -R blacktop/ipsw -p 'ipsw_*macOS_x86_64.tar.gz' -D /tmp/ipsw-dl
           tar -xzf /tmp/ipsw-dl/*.tar.gz -C "$HOME/.local/bin" ipsw
           rm -rf /tmp/ipsw-dl
 
