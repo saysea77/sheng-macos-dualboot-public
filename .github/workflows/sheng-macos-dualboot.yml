@@ -8,10 +8,12 @@ permissions:
 
 jobs:
   images:
-    runs-on: macos-26
+    runs-on: macos-26-intel
     timeout-minutes: 360
     env:
       HOMEBREW_NO_AUTO_UPDATE: 1
+      HOMEBREW_NO_INSTALL_UPGRADE: 1
+      HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: 1
       UNIXNU_IPSW_JOBS: 16
       ARTIFACT_RECIPIENT: ${{ vars.UNIXNU_ARTIFACT_RECIPIENT }}
     steps:
@@ -34,15 +36,52 @@ jobs:
         with:
           python-version: '3.14'
       - name: Install the UniXNU build tools
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
+          set -euo pipefail
           df -h "$RUNNER_TEMP"
-          brew install dtc llvm lld llvm@22 lld@22 cmake mtools ninja glslang shaderc \
-            spirv-tools bison pkgconf rustup unifdef openssl@3 zstd age blacktop/tap/ipsw
+          mkdir -p "$HOME/.local/bin"
+
+          # 1. Prebuilt C/C++ toolchain via conda-forge (avoids Homebrew source builds on macos-26-intel)
+          curl -fsSL https://micro.mamba.pm/api/micromamba/osx-64/latest | tar -xj -C "$HOME/.local" bin/micromamba
+          "$HOME/.local/bin/micromamba" create -y -p "$HOME/unixnu-env" -c conda-forge \
+            clang lld llvm-tools cmake ninja glslang shaderc spirv-tools bison pkg-config zstd openssl
+
+          # 2. Prebuilt age & ipsw binaries from GitHub Releases
+          curl -fsSL -o /tmp/age.tar.gz https://github.com/FiloSottile/age/releases/download/v1.2.1/age-v1.2.1-darwin-amd64.tar.gz
+          tar -xzf /tmp/age.tar.gz -C "$HOME/.local/bin" --strip-components=1 age/age age/age-keygen
+          rm -f /tmp/age.tar.gz
+
+          mkdir -p /tmp/ipsw-dl
+          gh release download -R blacktop/ipsw -p '*macOS_x86_64.tar.gz' -D /tmp/ipsw-dl
+          tar -xzf /tmp/ipsw-dl/*.tar.gz -C "$HOME/.local/bin" ipsw
+          rm -rf /tmp/ipsw-dl
+
+          # 3. Rust toolchain
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none
+          fi
+          export PATH="$HOME/unixnu-env/bin:$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
           rustup toolchain install 1.98.0 --profile minimal --component rust-src
+
+          # 4. Small C tools only (fast even if built from source)
+          for pkg in dtc mtools unifdef; do
+            if ! brew list "$pkg" >/dev/null 2>&1; then
+              brew install "$pkg"
+            fi
+          done
+
           {
+            echo "$HOME/unixnu-env/bin"
+            echo "$HOME/.local/bin"
             echo "$HOME/.cargo/bin"
-            echo "$(brew --prefix bison)/bin"
           } >> "$GITHUB_PATH"
+          echo "CLANG_BIN=$HOME/unixnu-env/bin/" >> "$GITHUB_ENV"
+
+          for t in clang llvm-lib llvm-rc lld-link dtc fdtget fdtput mformat mcopy cmake ninja zstd age ipsw bison pkg-config; do
+            command -v "$t" || { echo "MISSING: $t" >&2; exit 1; }
+          done
       - name: Build boot image and dedicated root image
         id: build
         env:
