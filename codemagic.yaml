@@ -1,0 +1,63 @@
+workflows:
+  sheng-macos-m2:
+    name: sheng macOS 27.3 dual boot (M2)
+    instance_type: mac_mini_m2
+    max_build_duration: 120
+    environment:
+      xcode: latest
+      vars:
+        HOMEBREW_NO_AUTO_UPDATE: "1"
+        UNIXNU_IPSW_JOBS: "16"
+        ARTIFACT_RECIPIENT: "age14feh7d8zjervgq0sqvu2l7r0pusml46yam0txwlyhchnsv5rw37qw362ha"
+    scripts:
+      - name: Verify secrets and environment
+        script: |
+          set -euo pipefail
+          df -h "$CM_BUILD_DIR"
+          sw_vers
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version || true
+          if [[ ! ${UNIXNU_UNIQUE_CHIP_ID:-} =~ ^[0-9a-fA-F]{16}$ ||
+                ${UNIXNU_UNIQUE_CHIP_ID:-} == 0000000000000000 ||
+                -z ${UNIXNU_LAB_PASSWORD:-} ]]; then
+            echo "ERROR: Please configure UNIXNU_UNIQUE_CHIP_ID (16 hex) and UNIXNU_LAB_PASSWORD in Codemagic Environment variables." >&2
+            exit 1
+          fi
+      - name: Install UniXNU build tools
+        script: |
+          set -euo pipefail
+          brew install python@3.14 dtc llvm lld llvm@22 lld@22 cmake mtools ninja glslang shaderc \
+            spirv-tools bison pkgconf rustup unifdef openssl@3 zstd age blacktop/tap/ipsw
+          export PATH="$HOME/.cargo/bin:$(brew --prefix python@3.14)/libexec/bin:$(brew --prefix bison)/bin:$PATH"
+          rustup toolchain install 1.98.0 --profile minimal --component rust-src
+          python3 --version
+      - name: Build and encrypt images
+        script: |
+          set -euo pipefail
+          export PATH="$HOME/.cargo/bin:$(brew --prefix python@3.14)/libexec/bin:$(brew --prefix bison)/bin:$PATH"
+          export DEVELOPER_DIR="$(xcode-select -p)"
+          BUILD_WORKSPACE="$CM_BUILD_DIR/sheng-work"
+          mkdir -p "$CM_BUILD_DIR/artifacts"
+          if ! bash build-macos.sh "$BUILD_WORKSPACE" >"$CM_BUILD_DIR/sheng-build.log" 2>&1; then
+            printf '\n=== SUB-LOG TAILS ===\n' >>"$CM_BUILD_DIR/sheng-build.log"
+            for f in "$BUILD_WORKSPACE"/UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/logs/*.log; do
+              [ -f "$f" ] || continue
+              printf '\n--- %s ---\n' "$(basename "$f")" >>"$CM_BUILD_DIR/sheng-build.log"
+              tail -n 120 "$f" >>"$CM_BUILD_DIR/sheng-build.log"
+            done
+            age -r "$ARTIFACT_RECIPIENT" -o "$CM_BUILD_DIR/artifacts/sheng-build.log.age" "$CM_BUILD_DIR/sheng-build.log"
+            echo "Build failed; encrypted diagnostic log saved to artifacts/sheng-build.log.age" >&2
+            exit 1
+          fi
+          target="$BUILD_WORKSPACE/UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos"
+          for file in "$target/boot/boot.img" "$target/package.manifest.json" "$target/runtime/data.dbr" \
+                      "$target/userdata/unixnu-root.json"; do
+            age -r "$ARTIFACT_RECIPIENT" -o "$CM_BUILD_DIR/artifacts/${file##*/}.age" "$file"
+          done
+          zstd -T0 -3 -c "$target/userdata/unixnu-root.img" \
+            | age -r "$ARTIFACT_RECIPIENT" \
+            | split -b 1024m -a 3 - "$CM_BUILD_DIR/artifacts/unixnu-root.img.zst.age.part-"
+          cd "$CM_BUILD_DIR/artifacts"
+          shasum -a 256 *.age *.age.part-* > SHA256SUMS
+    artifacts:
+      - artifacts/**
