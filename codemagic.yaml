@@ -30,13 +30,16 @@ workflows:
           set -euo pipefail
           brew install python@3.14 dtc llvm lld llvm@22 lld@22 cmake mtools ninja glslang shaderc \
             spirv-tools bison pkgconf rustup unifdef openssl@3 zstd age blacktop/tap/ipsw
-          export PATH="$HOME/.cargo/bin:$(brew --prefix python@3.14)/libexec/bin:$(brew --prefix bison)/bin:$PATH"
+          export PATH="$(brew --prefix rustup)/bin:$HOME/.cargo/bin:$(brew --prefix python@3.14)/libexec/bin:$(brew --prefix bison)/bin:$PATH"
           rustup toolchain install 1.98.0 --profile minimal --component rust-src
+          rustup default 1.98.0
           python3 --version
+          cargo --version
+          rustc --version
       - name: Build and encrypt images
         script: |
           set -euo pipefail
-          export PATH="$HOME/.cargo/bin:$(brew --prefix python@3.14)/libexec/bin:$(brew --prefix bison)/bin:$PATH"
+          export PATH="$(brew --prefix rustup)/bin:$HOME/.cargo/bin:$(brew --prefix python@3.14)/libexec/bin:$(brew --prefix bison)/bin:$PATH"
           export DEVELOPER_DIR="$(xcode-select -p)"
           BUILD_WORKSPACE="$CM_BUILD_DIR/sheng-work"
           mkdir -p "$CM_BUILD_DIR/artifacts"
