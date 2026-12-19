@@ -11,6 +11,11 @@ workflows:
         HOMEBREW_NO_AUTO_UPDATE: "1"
         UNIXNU_IPSW_JOBS: "16"
         ARTIFACT_RECIPIENT: "age14feh7d8zjervgq0sqvu2l7r0pusml46yam0txwlyhchnsv5rw37qw362ha"
+        CORE_REF: "abf2cc01"
+        DEVICE_REF: "73377933"
+        UEFI_REF: "39e7a6ea"
+        LINUX_PART_BYTES: "124748038144"
+        DATA_GIB: "90"
     scripts:
       - name: Verify secrets and environment
         script: |
@@ -22,7 +27,7 @@ workflows:
           if [[ ! ${UNIXNU_UNIQUE_CHIP_ID:-} =~ ^[0-9a-fA-F]{16}$ ||
                 ${UNIXNU_UNIQUE_CHIP_ID:-} == 0000000000000000 ||
                 -z ${UNIXNU_LAB_PASSWORD:-} ]]; then
-            echo "ERROR: Please configure UNIXNU_UNIQUE_CHIP_ID (16 hex) and UNIXNU_LAB_PASSWORD in Codemagic Environment variables." >&2
+            echo "ERROR: Missing UNIXNU_UNIQUE_CHIP_ID or UNIXNU_LAB_PASSWORD." >&2
             exit 1
           fi
       - name: Install UniXNU build tools
@@ -36,25 +41,123 @@ workflows:
           python3 --version
           cargo --version
           rustc --version
-      - name: Build and encrypt images
+      - name: Build and encrypt latest upstream images
         script: |
           set -euo pipefail
           export PATH="$(brew --prefix rustup)/bin:$HOME/.cargo/bin:$(brew --prefix python@3.14)/libexec/bin:$(brew --prefix bison)/bin:$PATH"
           export DEVELOPER_DIR="$(xcode-select -p)"
-          BUILD_WORKSPACE="$CM_BUILD_DIR/sheng-work"
-          mkdir -p "$CM_BUILD_DIR/artifacts"
-          if ! bash build-macos.sh "$BUILD_WORKSPACE" >"$CM_BUILD_DIR/sheng-build.log" 2>&1; then
-            printf '\n=== SUB-LOG TAILS ===\n' >>"$CM_BUILD_DIR/sheng-build.log"
-            for f in "$BUILD_WORKSPACE"/UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/logs/*.log; do
-              [ -f "$f" ] || continue
-              printf '\n--- %s ---\n' "$(basename "$f")" >>"$CM_BUILD_DIR/sheng-build.log"
-              tail -n 120 "$f" >>"$CM_BUILD_DIR/sheng-build.log"
+          WS="$CM_BUILD_DIR/sheng-work"
+          mkdir -p "$WS" "$CM_BUILD_DIR/artifacts"
+          LOG="$CM_BUILD_DIR/sheng-build.log"
+          build_all() {
+            set -euo pipefail
+            clone_pin() {
+              local dest=$1 repo=$2 ref=$3
+              git init -q "$dest"
+              git -C "$dest" remote add origin "https://github.com/UniXNU/$repo.git"
+              git -C "$dest" fetch --depth 1 origin "$ref"
+              git -C "$dest" switch --detach FETCH_HEAD
+              echo "PINNED $repo $(git -C "$dest" rev-parse HEAD)"
+            }
+            clone_pin "$WS/UniXNU" UniXNU "$CORE_REF"
+            clone_pin "$WS/UniXNU-sheng" UniXNU-sheng "$DEVICE_REF"
+            clone_pin "$WS/uefi-sheng" uefi-sheng "$UEFI_REF"
+            git -C "$WS/UniXNU" submodule update --init --recursive --depth 1
+            git -C "$WS/UniXNU-sheng" submodule update --init --recursive --depth 1
+            git -C "$WS/uefi-sheng" submodule update --init --recursive --depth 1
+
+            # Surgical dual-boot edits: target GPT partition "linux" (116.18 GiB), Data=90 GiB, boot.img<=192 MiB
+            python3 - "$WS" "$DATA_GIB" "$LINUX_PART_BYTES" <<'PY'
+          import sys
+          from pathlib import Path
+          ws, data_gib, part_bytes = Path(sys.argv[1]), sys.argv[2], int(sys.argv[3])
+
+          def replace_once(path: Path, old: str, new: str):
+              text = path.read_text()
+              count = text.count(old)
+              assert count == 1, f"{path}: expected 1 match for {old!r}, got {count}"
+              path.write_text(text.replace(old, new, 1))
+              print(f"PATCHED {path.name}: {old!r} -> {new!r}")
+
+          # 1. ShengUfs RootLayout.h -> search GPT entry "linux"
+          replace_once(ws / "UniXNU-sheng/drivers/ShengUfs/RootLayout.h",
+                       'static const char wanted[] = "userdata";',
+                       'static const char wanted[] = "linux";')
+          # 2. SourceStorage.cpp bench helper -> "linux"
+          replace_once(ws / "UniXNU-sheng/package/SourceStorage.cpp",
+                       'native_ufs_part_find("userdata",',
+                       'native_ufs_part_find("linux",')
+          # 3. board.toml -> Data 90 GiB & max_image_bytes 192 MiB
+          replace_once(ws / "UniXNU-sheng/board.toml",
+                       '"data_gib" = 210',
+                       f'"data_gib" = {data_gib}')
+          replace_once(ws / "UniXNU-sheng/board.toml",
+                       '"max_image_bytes" = 202375168',
+                       '"max_image_bytes" = 201326592')
+          # 4. userdata.py -> use LINUX_PART_BYTES capacity & output target_partition="linux"
+          replace_once(ws / "UniXNU/scripts/unixnu/userdata.py",
+                       "capacity = (spec['last_lba'] - spec['first_lba'] + 1) * spec.get('lba_bytes', 4096)",
+                       f"capacity = {part_bytes}")
+          PY
+
+            cd "$WS/UniXNU"
+            llvm=$(brew --prefix llvm@22)
+            lld=$(brew --prefix lld@22)
+            mkdir -p .cache/edk2-llvm22
+            for tool in clang llvm-lib llvm-rc; do
+              ln -sfn "$llvm/bin/$tool" ".cache/edk2-llvm22/$tool"
             done
-            age -r "$ARTIFACT_RECIPIENT" -o "$CM_BUILD_DIR/artifacts/sheng-build.log.age" "$CM_BUILD_DIR/sheng-build.log"
+            ln -sfn "$lld/bin/lld-link" .cache/edk2-llvm22/lld-link
+            export CLANG_BIN="$PWD/.cache/edk2-llvm22/"
+
+            ./unixnu defconfig sheng_macos_defconfig -D ../UniXNU-sheng --os macos-27
+            ./unixnu fetch --os macos-27
+            python3 ../UniXNU-sheng/scripts/prepare-macos-install.py
+            ../UniXNU-sheng/scripts/package.sh --os macos-27 --uefi ../uefi-sheng
+
+            target=out/sheng/macos-27.3-26C5035r/sheng_macos
+            test -s "$target/boot/boot.img"
+            size=$(stat -f %z "$target/boot/boot.img")
+            echo "BOOT_IMG_BYTES=$size"
+            (( size <= 201326592 ))
+
+            objects=()
+            for window in OS SystemOS App; do
+              if [ -f "$target/tree/build/verified-root-$window/hashes.bin" ]; then
+                objects+=(--object "$window.vroot=$target/tree/build/verified-root-$window/hashes.bin")
+              fi
+            done
+            ./unixnu build userdata -D ../UniXNU-sheng --os macos-27 "${objects[@]}"
+
+            # Normalize metadata to mark target_partition=linux
+            python3 - "$target/userdata/userdata-root.json" "$LINUX_PART_BYTES" <<'PY'
+          import json, sys
+          from pathlib import Path
+          p = Path(sys.argv[1])
+          d = json.loads(p.read_text())
+          d["target_partition"] = "linux"
+          d["userdata_bytes"] = int(sys.argv[2])
+          d["flash_command"] = d["flash_command"].replace("flash userdata", "flash linux")
+          d["upstream_core"] = "abf2cc01"
+          d["upstream_device"] = "73377933"
+          d["upstream_uefi"] = "39e7a6ea"
+          p.write_text(json.dumps(d, indent=2) + "\n")
+          PY
+            mv "$target/userdata/userdata-root.img" "$target/userdata/unixnu-root.img"
+            mv "$target/userdata/userdata-root.json" "$target/userdata/unixnu-root.json"
+          }
+          if ! build_all >"$LOG" 2>&1; then
+            printf '\n=== SUB-LOG TAILS ===\n' >>"$LOG"
+            for f in "$WS"/UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/logs/*.log; do
+              [ -f "$f" ] || continue
+              printf '\n--- %s ---\n' "$(basename "$f")" >>"$LOG"
+              tail -n 120 "$f" >>"$LOG"
+            done
+            age -r "$ARTIFACT_RECIPIENT" -o "$CM_BUILD_DIR/artifacts/sheng-build.log.age" "$LOG"
             echo "Build failed; encrypted diagnostic log saved to artifacts/sheng-build.log.age" >&2
             exit 1
           fi
-          target="$BUILD_WORKSPACE/UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos"
+          target="$WS/UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos"
           for file in "$target/boot/boot.img" "$target/package.manifest.json" "$target/runtime/data.dbr" \
                       "$target/userdata/unixnu-root.json"; do
             age -r "$ARTIFACT_RECIPIENT" -o "$CM_BUILD_DIR/artifacts/${file##*/}.age" "$file"
