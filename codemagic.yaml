@@ -86,12 +86,15 @@ workflows:
           replace_once(ws / "UniXNU-sheng/board.toml",
                        '"max_image_bytes" = 202375168',
                        '"max_image_bytes" = 201326592')
+          replace_once(ws / "UniXNU-sheng/board.toml",
+                       '"timeout" = 1',
+                       '"timeout" = 10')
           replace_once(ws / "UniXNU/scripts/unixnu/userdata.py",
                        "capacity = (spec['last_lba'] - spec['first_lba'] + 1) * spec.get('lba_bytes', 4096)",
                        f"capacity = {part_bytes}")
           PYEOF
           python3 /tmp/patch_dualboot.py "$WS" "$DATA_GIB" "$LINUX_PART_BYTES"
-      - name: Build and encrypt images
+      - name: Build boot.img and boot_init.img (auto data-reset=1)
         script: |
           set -euo pipefail
           export PATH="$(brew --prefix rustup)/bin:$HOME/.cargo/bin:$(brew --prefix python@3.14)/libexec/bin:$(brew --prefix bison)/bin:$PATH"
@@ -117,18 +120,35 @@ workflows:
           ../UniXNU-sheng/scripts/package.sh --os macos-27 --uefi ../uefi-sheng
 
           target=out/sheng/macos-27.3-26C5035r/sheng_macos
-          test -s "$target/boot/boot.img"
-          size=$(stat -f %z "$target/boot/boot.img")
-          echo "BOOT_IMG_BYTES=$size"
-          (( size <= 201326592 ))
+          cp "$target/boot/boot.img" "$target/boot/boot_normal.img"
+          cp "$target/package.manifest.json" "$target/package.manifest.normal.json"
 
-          objects=()
-          for window in OS SystemOS App; do
-            if [ -f "$target/tree/build/verified-root-$window/hashes.bin" ]; then
-              objects+=(--object "$window.vroot=$target/tree/build/verified-root-$window/hashes.bin")
-            fi
+          # Now patch board.toml for zero-keypress first-boot Data initialization (boot_init.img)
+          python3 - <<'PYEOF'
+          from pathlib import Path
+          p = Path("../UniXNU-sheng/board.toml")
+          t = p.read_text()
+          old_t = '"timeout" = 10'
+          old_k = '"ci-mps=0", "fingerprint=1"]'
+          assert t.count(old_t) == 1, f"timeout count={t.count(old_t)}"
+          assert t.count(old_k) == 1, f"kargs count={t.count(old_k)}"
+          t = t.replace(old_t, '"timeout" = 1', 1)
+          t = t.replace(old_k, '"ci-mps=0", "fingerprint=1", "data-reset=1"]', 1)
+          p.write_text(t)
+          print("PATCHED board.toml for boot_init.img (data-reset=1)")
+          PYEOF
+
+          ./unixnu build payload -D ../UniXNU-sheng --os macos-27 --data-ramdisk "$target/runtime/data.dbr"
+          ./unixnu bootimg -D ../UniXNU-sheng --os macos-27 --uefi ../uefi-sheng
+          cp "$target/boot/boot.img" "$target/boot/boot_init.img"
+          cp "$target/boot/boot_normal.img" "$target/boot/boot.img"
+          cp "$target/package.manifest.normal.json" "$target/package.manifest.json"
+
+          for img in boot.img boot_init.img; do
+            size=$(stat -f %z "$target/boot/$img")
+            echo "$img BYTES=$size"
+            (( size > 0 && size <= 201326592 ))
           done
-          ./unixnu build userdata -D ../UniXNU-sheng --os macos-27 "${objects[@]}"
           SHEOF
           chmod +x /tmp/run_build.sh
 
@@ -145,30 +165,10 @@ workflows:
           fi
 
           target="$WS/UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos"
-          python3 - "$target/userdata/userdata-root.json" "$LINUX_PART_BYTES" "$CORE_REF" "$DEVICE_REF" "$UEFI_REF" <<'PYEOF'
-          import json, sys
-          from pathlib import Path
-          p = Path(sys.argv[1])
-          d = json.loads(p.read_text())
-          d["target_partition"] = "linux"
-          d["userdata_bytes"] = int(sys.argv[2])
-          d["flash_command"] = d["flash_command"].replace("flash userdata", "flash linux")
-          d["upstream_core"] = sys.argv[3]
-          d["upstream_device"] = sys.argv[4]
-          d["upstream_uefi"] = sys.argv[5]
-          p.write_text(json.dumps(d, indent=2) + "\n")
-          PYEOF
-          mv "$target/userdata/userdata-root.img" "$target/userdata/unixnu-root.img"
-          mv "$target/userdata/userdata-root.json" "$target/userdata/unixnu-root.json"
-
-          for file in "$target/boot/boot.img" "$target/package.manifest.json" "$target/runtime/data.dbr" \
-                      "$target/userdata/unixnu-root.json"; do
+          for file in "$target/boot/boot.img" "$target/boot/boot_init.img" "$target/package.manifest.json" "$target/runtime/data.dbr"; do
             age -r "$ARTIFACT_RECIPIENT" -o "$CM_BUILD_DIR/artifacts/${file##*/}.age" "$file"
           done
-          zstd -T0 -3 -c "$target/userdata/unixnu-root.img" \
-            | age -r "$ARTIFACT_RECIPIENT" \
-            | split -b 1024m -a 3 - "$CM_BUILD_DIR/artifacts/unixnu-root.img.zst.age.part-"
           cd "$CM_BUILD_DIR/artifacts"
-          shasum -a 256 *.age *.age.part-* > SHA256SUMS
+          shasum -a 256 *.age > SHA256SUMS
     artifacts:
       - artifacts/**
