@@ -138,7 +138,7 @@ workflows:
           print("PATCHED board.toml for boot_init.img (data-reset=1)")
           PYEOF
 
-          ./unixnu build payload -D ../UniXNU-sheng --os macos-27 --data-ramdisk "$target/runtime/data.dbr"
+          ./unixnu build payload -D ../UniXNU-sheng --os macos-27 --uefi ../uefi-sheng --data-ramdisk "$target/runtime/data.dbr"
           ./unixnu bootimg -D ../UniXNU-sheng --os macos-27 --uefi ../uefi-sheng
           cp "$target/boot/boot.img" "$target/boot/boot_init.img"
           cp "$target/boot/boot_normal.img" "$target/boot/boot.img"
