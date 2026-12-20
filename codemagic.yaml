@@ -11,9 +11,9 @@ workflows:
         HOMEBREW_NO_AUTO_UPDATE: "1"
         UNIXNU_IPSW_JOBS: "16"
         ARTIFACT_RECIPIENT: "age14feh7d8zjervgq0sqvu2l7r0pusml46yam0txwlyhchnsv5rw37qw362ha"
-        CORE_REF: "f10b5e9b"
-        DEVICE_REF: "b33607ab"
-        UEFI_REF: "39e7a6ea"
+        CORE_REF: "f10b5e9b94ddc22e310d7289b1186e2e74b65da6"
+        DEVICE_REF: "b33607ab68f27a16f64ddf6562a2d2d1a8f6eb66"
+        UEFI_REF: "39e7a6ea91b80941cdf9e1dafaad7264909c2d06"
         LINUX_PART_BYTES: "124748038144"
         DATA_GIB: "90"
     scripts:
