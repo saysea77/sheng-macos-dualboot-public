@@ -169,6 +169,12 @@ workflows:
           set -euo pipefail
           ./unixnu defconfig sheng_macos_defconfig -D ../UniXNU-sheng --os macos-27
           ./unixnu fetch --os macos-27
+          for mf in out/feeds/mu_basecore-*/BaseTools/Source/C/VfrCompile/GNUmakefile; do
+            if [ -f "$mf" ] && ! grep -q '^\.NOTPARALLEL:' "$mf"; then
+              printf '\n.NOTPARALLEL:\n' >> "$mf"
+              echo "PATCHED $mf with .NOTPARALLEL:"
+            fi
+          done
           python3 ../UniXNU-sheng/scripts/prepare-macos-install.py
           ../UniXNU-sheng/scripts/package.sh --os macos-27 --uefi ../uefi-sheng
 
