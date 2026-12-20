@@ -11,9 +11,9 @@ workflows:
         HOMEBREW_NO_AUTO_UPDATE: "1"
         UNIXNU_IPSW_JOBS: "16"
         ARTIFACT_RECIPIENT: "age14feh7d8zjervgq0sqvu2l7r0pusml46yam0txwlyhchnsv5rw37qw362ha"
-        CORE_REF: "f10b5e9b94ddc22e310d7289b1186e2e74b65da6"
-        DEVICE_REF: "b33607ab68f27a16f64ddf6562a2d2d1a8f6eb66"
-        UEFI_REF: "39e7a6ea91b80941cdf9e1dafaad7264909c2d06"
+        CORE_REF: "733ec93c4b6e41e9b08eef71c7062a9f4758418f"
+        DEVICE_REF: "358df514adf25918951b6391954964776d215315"
+        UEFI_REF: "f8cd5789f33614fabee0901fbb512b050efbaa58"
         LINUX_PART_BYTES: "124748038144"
         DATA_GIB: "90"
     scripts:
@@ -41,7 +41,7 @@ workflows:
           python3 --version
           cargo --version
           rustc --version
-      - name: Clone and patch latest upstream (2026-12-20)
+      - name: Clone and patch latest upstream (2026-12-21 zh-CN)
         script: |
           set -euo pipefail
           WS="$CM_BUILD_DIR/sheng-work"
@@ -92,6 +92,59 @@ workflows:
           replace_once(ws / "UniXNU/scripts/unixnu/userdata.py",
                        "capacity = (spec['last_lba'] - spec['first_lba'] + 1) * spec.get('lba_bytes', 4096)",
                        f"capacity = {part_bytes}")
+
+          seed_py = ws / "UniXNU/scripts/make-macos-data-seed.py"
+          helper = '''
+          def add_zh_cn_defaults(mount, user_name=None, uid=501, gid=20):
+              """Pre-seed Simplified Chinese, Asia/Shanghai timezone, and Simplified Pinyin input method."""
+              global_path = mount / 'Library/Preferences/.GlobalPreferences.plist'
+              gprefs = plistlib.loads(global_path.read_bytes()) if global_path.is_file() else {}
+              gprefs['AppleLanguages'] = ['zh-Hans-CN']
+              gprefs['AppleLocale'] = 'zh_CN'
+              gprefs['AppleTextDirection'] = False
+              write_root(global_path, plistlib.dumps(gprefs, fmt=plistlib.FMT_BINARY), 0o644)
+
+              localtime = mount / 'private/etc/localtime'
+              localtime.parent.mkdir(parents=True, exist_ok=True)
+              if localtime.exists() or localtime.is_symlink():
+                  localtime.unlink()
+              os.symlink('/var/db/timezone/zoneinfo/Asia/Shanghai', localtime)
+              os.lchown(localtime, 0, 0)
+
+              if user_name:
+                  uprefs_dir = mount / 'Users' / user_name / 'Library/Preferences'
+                  uprefs_dir.mkdir(parents=True, exist_ok=True)
+                  ugp = uprefs_dir / '.GlobalPreferences.plist'
+                  ug = plistlib.loads(ugp.read_bytes()) if ugp.is_file() else {}
+                  ug['AppleLanguages'] = ['zh-Hans-CN']
+                  ug['AppleLocale'] = 'zh_CN'
+                  ug['AppleMeasurementUnits'] = 'Centimeters'
+                  ug['AppleMetricUnits'] = True
+                  ug['AppleTemperatureUnit'] = 'Celsius'
+                  ugp.write_bytes(plistlib.dumps(ug, fmt=plistlib.FMT_BINARY))
+                  os.chown(ugp, uid, gid)
+                  ugp.chmod(0o600)
+
+                  hitoolbox = uprefs_dir / 'com.apple.HIToolbox.plist'
+                  abc = {'InputSourceKind': 'Keyboard Layout', 'KeyboardLayout ID': 252, 'KeyboardLayout Name': 'ABC'}
+                  scim_bundle = {'Bundle ID': 'com.apple.inputmethod.SCIM', 'InputSourceKind': 'Keyboard Input Method'}
+                  pinyin = {'Bundle ID': 'com.apple.inputmethod.SCIM', 'Input Mode': 'com.apple.inputmethod.SCIM.ITABC', 'InputSourceKind': 'Input Mode'}
+                  hitoolbox.write_bytes(plistlib.dumps({
+                      'AppleCurrentKeyboardLayoutInputSourceID': 'com.apple.keylayout.ABC',
+                      'AppleEnabledInputSources': [abc, scim_bundle, pinyin],
+                      'AppleInputSourceHistory': [pinyin, abc],
+                      'AppleSelectedInputSources': [pinyin],
+                  }, fmt=plistlib.FMT_BINARY))
+                  os.chown(hitoolbox, uid, gid)
+                  hitoolbox.chmod(0o600)
+              print('SEEDED zh-Hans-CN + Asia/Shanghai + SCIM.ITABC', file=sys.stderr)
+          '''
+          replace_once(seed_py,
+                       "def add_keyboard_types(mount, entries):",
+                       helper + "\n\ndef add_keyboard_types(mount, entries):")
+          replace_once(seed_py,
+                       "            remove_volume_logs(scratch)",
+                       "            add_zh_cn_defaults(scratch, args.user.split(':', 1)[0] if args.user else None)\n            remove_volume_logs(scratch)")
           PYEOF
           python3 /tmp/patch_dualboot.py "$WS" "$DATA_GIB" "$LINUX_PART_BYTES"
       - name: Build boot.img and boot_init.img (auto data-reset=1)
