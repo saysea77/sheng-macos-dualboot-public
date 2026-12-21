@@ -93,11 +93,14 @@ workflows:
                        "capacity = (spec['last_lba'] - spec['first_lba'] + 1) * spec.get('lba_bytes', 4096)",
                        f"capacity = {part_bytes}")
 
-          # Extend lockscreen fingerprint plugin wait from 8s -> 30s and add syslog trace
+          # Extend lockscreen fingerprint plugin wait from 8s -> 30s and add entry + spawn syslog trace
           fp_auth = ws / "UniXNU-sheng/scripts/fp/FingerprintAuthorization.c"
           replace_once(fp_auth,
                        "#include <unistd.h>",
                        "#include <unistd.h>\n#include <syslog.h>")
+          replace_once(fp_auth,
+                       "static int verify(Mechanism *m) {\n uid_t owner;struct stat console,db;",
+                       'static int verify(Mechanism *m) {\n uid_t owner=0;struct stat console,db;\n int _orc=fp_owner_uid(&owner), _crc=stat("/dev/console",&console), _lck=locked(), _dis=(access("/var/db/sheng-fp/lockscreen_disabled",F_OK)==0), _drc=lstat("/var/db/sheng-fp/db.bin",&db);\n syslog(LOG_NOTICE, "sheng-fp-auth: enter euid=%u orc=%d owner=%u crc=%d cuid=%u locked=%d dis=%d drc=%d dbok=%d", (unsigned)geteuid(), _orc, (unsigned)owner, _crc, _crc==0?(unsigned)console.st_uid:0u, _lck, _dis, _drc, _drc==0?sheng_fp_db_enrolled(&db):0);')
           replace_once(fp_auth,
                        'char *args[]={(char*)cli,"identify","8000",NULL};',
                        'syslog(LOG_NOTICE, "sheng-fp-auth: spawning identify 30000");\n char *args[]={(char*)cli,"identify","30000",NULL};')
@@ -108,7 +111,7 @@ workflows:
           seed_py = ws / "UniXNU/scripts/make-macos-data-seed.py"
           helper = '''
           def add_zh_cn_defaults(mount, user_name=None, uid=501, gid=20):
-              """Pre-seed Simplified Chinese, Asia/Shanghai timezone, and Simplified Pinyin input method."""
+              """Pre-seed Simplified Chinese, Asia/Shanghai timezone, Simplified Pinyin, auto-SSH, and no lockscreen password."""
               global_path = mount / 'Library/Preferences/.GlobalPreferences.plist'
               gprefs = plistlib.loads(global_path.read_bytes()) if global_path.is_file() else {}
               gprefs['AppleLanguages'] = ['zh-Hans-CN']
@@ -116,18 +119,12 @@ workflows:
               gprefs['AppleTextDirection'] = False
               write_root(global_path, plistlib.dumps(gprefs, fmt=plistlib.FMT_BINARY), 0o644)
 
-              # Pre-enable Accessibility Keyboard at system & login/lock screen
-              sys_acc = mount / 'Library/Preferences/com.apple.Accessibility.plist'
-              acc = plistlib.loads(sys_acc.read_bytes()) if sys_acc.is_file() else {}
-              acc['AssistiveControlEnabled'] = True
-              acc['ApplicationAccessibilityEnabled'] = True
-              write_root(sys_acc, plistlib.dumps(acc, fmt=plistlib.FMT_BINARY), 0o644)
-
-              lw_path = mount / LOGINWINDOW_PREFS
-              lw = plistlib.loads(lw_path.read_bytes()) if lw_path.is_file() else {}
-              lw['showAccessibilityOptions'] = True
-              lw['virtualKeyboardOnOff'] = True
-              write_root(lw_path, plistlib.dumps(lw, fmt=plistlib.FMT_BINARY), 0o644)
+              # Auto-enable SSH (Remote Login) out of the box
+              ld_disabled = mount / 'private/var/db/com.apple.xpc.launchd/disabled.plist'
+              ld_disabled.parent.mkdir(parents=True, exist_ok=True)
+              dp = plistlib.loads(ld_disabled.read_bytes()) if ld_disabled.is_file() else {}
+              dp['com.openssh.sshd'] = False
+              write_root(ld_disabled, plistlib.dumps(dp, fmt=plistlib.FMT_XML), 0o644)
 
               localtime = mount / 'private/etc/localtime'
               localtime.parent.mkdir(parents=True, exist_ok=True)
@@ -150,13 +147,17 @@ workflows:
                   os.chown(ugp, uid, gid)
                   ugp.chmod(0o600)
 
-                  uacc = uprefs_dir / 'com.apple.Accessibility.plist'
-                  uacc.write_bytes(plistlib.dumps({
-                      'AssistiveControlEnabled': True,
-                      'ApplicationAccessibilityEnabled': True,
-                  }, fmt=plistlib.FMT_BINARY))
-                  os.chown(uacc, uid, gid)
-                  uacc.chmod(0o600)
+                  # First-boot: do not require password on sleep/screensaver
+                  ss = uprefs_dir / 'com.apple.screensaver.plist'
+                  ss.write_bytes(plistlib.dumps({'askForPassword': 0, 'askForPasswordDelay': 0}, fmt=plistlib.FMT_BINARY))
+                  os.chown(ss, uid, gid)
+                  ss.chmod(0o600)
+
+                  # Show top menu bar Input Menu (for 1-tap Keyboard Viewer on desktop)
+                  tim = uprefs_dir / 'com.apple.TextInputMenu.plist'
+                  tim.write_bytes(plistlib.dumps({'visible': True}, fmt=plistlib.FMT_BINARY))
+                  os.chown(tim, uid, gid)
+                  tim.chmod(0o600)
 
                   hitoolbox = uprefs_dir / 'com.apple.HIToolbox.plist'
                   abc = {'InputSourceKind': 'Keyboard Layout', 'KeyboardLayout ID': 252, 'KeyboardLayout Name': 'ABC'}
@@ -170,7 +171,7 @@ workflows:
                   }, fmt=plistlib.FMT_BINARY))
                   os.chown(hitoolbox, uid, gid)
                   hitoolbox.chmod(0o600)
-              print('SEEDED zh-Hans-CN + Asia/Shanghai + SCIM.ITABC', file=sys.stderr)
+              print('SEEDED zh-Hans-CN + Asia/Shanghai + SCIM.ITABC + AutoSSH + NoLockPwd', file=sys.stderr)
           '''
           replace_once(seed_py,
                        "def add_keyboard_types(mount, entries):",
@@ -178,7 +179,20 @@ workflows:
           replace_once(seed_py,
                        "            remove_volume_logs(scratch)",
                        "            add_zh_cn_defaults(scratch, args.user.split(':', 1)[0] if args.user else None)\n            remove_volume_logs(scratch)")
-          # Clean quiet DarwinBoot: silence on-screen Print() and framebuffer DEBUG_ERROR banners (zero scrolling text)
+
+          # 1) Silence uefi-sheng framebuffer debug console (eliminates scrolling code & SecurityLock banner)
+          fb_serial = ws / "uefi-sheng/Silicon/Silicium/SiliciumPkg/Library/FrameBufferSerialPortLib/FrameBufferSerialPortLib.c"
+          replace_once(fb_serial,
+                       "  EFI_FRAME_BUFFER_POSITION *CurrentPosition;",
+                       "  volatile BOOLEAN _quiet_fb = TRUE;\n  if (_quiet_fb) { (VOID)FbBase; (VOID)FbLength; (VOID)Character; return; }\n  EFI_FRAME_BUFFER_POSITION *CurrentPosition;")
+
+          # 2) Hide UniXNU boot menu when timeout == 0 (skip drawing frame/entries while keeping GOP init intact)
+          menu_c = ws / "UniXNU/package/UniXNUPkg/Library/UniXNULib/Menu.c"
+          replace_once(menu_c,
+                       "  UniXNUUiDrawFrame (Ui, Config);",
+                       '  if (RemainingMs == 0) {\n    UniXNULog ("menu: timeout 0, silent boot default");\n    return Config->DefaultIndex;\n  }\n  UniXNUUiDrawFrame (Ui, Config);')
+
+          # 3) Clean quiet DarwinBoot: silence on-screen Print() and framebuffer DEBUG_ERROR banners
           darwin_c = ws / "UniXNU/drivers/DarwinBoot/DarwinBootPkg/Driver/DarwinBoot.c"
           replace_once(darwin_c,
                        '#include "LoaderInputs.h"',
