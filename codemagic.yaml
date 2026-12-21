@@ -88,10 +88,22 @@ workflows:
                        '"max_image_bytes" = 201326592')
           replace_once(ws / "UniXNU-sheng/board.toml",
                        '"timeout" = 1',
-                       '"timeout" = 10')
+                       '"timeout" = 0')
           replace_once(ws / "UniXNU/scripts/unixnu/userdata.py",
                        "capacity = (spec['last_lba'] - spec['first_lba'] + 1) * spec.get('lba_bytes', 4096)",
                        f"capacity = {part_bytes}")
+
+          # Extend lockscreen fingerprint plugin wait from 8s -> 30s and add syslog trace
+          fp_auth = ws / "UniXNU-sheng/scripts/fp/FingerprintAuthorization.c"
+          replace_once(fp_auth,
+                       "#include <unistd.h>",
+                       "#include <unistd.h>\n#include <syslog.h>")
+          replace_once(fp_auth,
+                       'char *args[]={(char*)cli,"identify","8000",NULL};',
+                       'syslog(LOG_NOTICE, "sheng-fp-auth: spawning identify 30000");\n char *args[]={(char*)cli,"identify","30000",NULL};')
+          replace_once(fp_auth,
+                       "if(now.tv_sec-start.tv_sec>=12){",
+                       "if(now.tv_sec-start.tv_sec>=34){")
 
           seed_py = ws / "UniXNU/scripts/make-macos-data-seed.py"
           helper = '''
@@ -103,6 +115,19 @@ workflows:
               gprefs['AppleLocale'] = 'zh_CN'
               gprefs['AppleTextDirection'] = False
               write_root(global_path, plistlib.dumps(gprefs, fmt=plistlib.FMT_BINARY), 0o644)
+
+              # Pre-enable Accessibility Keyboard at system & login/lock screen
+              sys_acc = mount / 'Library/Preferences/com.apple.Accessibility.plist'
+              acc = plistlib.loads(sys_acc.read_bytes()) if sys_acc.is_file() else {}
+              acc['AssistiveControlEnabled'] = True
+              acc['ApplicationAccessibilityEnabled'] = True
+              write_root(sys_acc, plistlib.dumps(acc, fmt=plistlib.FMT_BINARY), 0o644)
+
+              lw_path = mount / LOGINWINDOW_PREFS
+              lw = plistlib.loads(lw_path.read_bytes()) if lw_path.is_file() else {}
+              lw['showAccessibilityOptions'] = True
+              lw['virtualKeyboardOnOff'] = True
+              write_root(lw_path, plistlib.dumps(lw, fmt=plistlib.FMT_BINARY), 0o644)
 
               localtime = mount / 'private/etc/localtime'
               localtime.parent.mkdir(parents=True, exist_ok=True)
@@ -125,6 +150,14 @@ workflows:
                   os.chown(ugp, uid, gid)
                   ugp.chmod(0o600)
 
+                  uacc = uprefs_dir / 'com.apple.Accessibility.plist'
+                  uacc.write_bytes(plistlib.dumps({
+                      'AssistiveControlEnabled': True,
+                      'ApplicationAccessibilityEnabled': True,
+                  }, fmt=plistlib.FMT_BINARY))
+                  os.chown(uacc, uid, gid)
+                  uacc.chmod(0o600)
+
                   hitoolbox = uprefs_dir / 'com.apple.HIToolbox.plist'
                   abc = {'InputSourceKind': 'Keyboard Layout', 'KeyboardLayout ID': 252, 'KeyboardLayout Name': 'ABC'}
                   scim_bundle = {'Bundle ID': 'com.apple.inputmethod.SCIM', 'InputSourceKind': 'Keyboard Input Method'}
@@ -145,6 +178,136 @@ workflows:
           replace_once(seed_py,
                        "            remove_volume_logs(scratch)",
                        "            add_zh_cn_defaults(scratch, args.user.split(':', 1)[0] if args.user else None)\n            remove_volume_logs(scratch)")
+          # Plan B: return active slot B -> A (+ bBootLunEn=1) and skip UniXNU menu draw on timeout=0
+          import urllib.request
+          slot_hdr_url = "https://raw.githubusercontent.com/saysea77/UEFI-sheng/main/Include/SharkySlotCore.h"
+          slot_hdr_dst = ws / "UniXNU/package/UniXNUPkg/Library/UniXNULib/SharkySlotCore.h"
+          urllib.request.urlretrieve(slot_hdr_url, slot_hdr_dst)
+          print("FETCHED SharkySlotCore.h")
+
+          menu_c = ws / "UniXNU/package/UniXNUPkg/Library/UniXNULib/Menu.c"
+          slot_helper = '''
+          #define SHARKY_UEFI_TYPES 1
+          #include "SharkySlotCore.h"
+          #include <Protocol/BlockIo.h>
+          #include <Library/MemoryAllocationLib.h>
+
+          typedef struct _SHENG_UFS_DEV_CFG SHENG_UFS_DEV_CFG;
+          typedef EFI_STATUS (EFIAPI *SHENG_RW_UFS_ATTR)(
+            IN SHENG_UFS_DEV_CFG *This,
+            IN BOOLEAN            Read,
+            IN UINT8              AttrId,
+            IN UINT8              Index,
+            IN UINT8              Selector,
+            IN OUT UINT8         *Attr,
+            IN OUT UINT32        *AttrSize
+            );
+          struct _SHENG_UFS_DEV_CFG {
+            VOID              *ReadWriteUfsDesc;
+            VOID              *ReadWriteUfsFlag;
+            SHENG_RW_UFS_ATTR  RwUfsAttribute;
+          };
+
+          STATIC VOID
+          ShengReturnActiveSlotToA (VOID)
+          {
+            EFI_GUID UfsCfgGuid = { 0xb81bfab0, 0x0eb3, 0x4cf9, { 0x84, 0x65, 0x7f, 0xa9, 0x87, 0x36, 0x54, 0x6b } };
+            UINTN HandleCount = 0;
+            EFI_HANDLE *Handles = NULL;
+            if (EFI_ERROR (gBS->LocateHandleBuffer (ByProtocol, &gEfiBlockIoProtocolGuid, NULL, &HandleCount, &Handles)) ||
+                Handles == NULL || HandleCount == 0) {
+              return;
+            }
+            UINTN EntriesBufSz = (UINTN)SHARKY_GPT_MAX_ENTRIES * (UINTN)SHARKY_GPT_ENTRY_SIZE;
+            UINT8 *PrimHdr = AllocateZeroPool (SHARKY_GPT_SECTOR_SIZE);
+            UINT8 *BakHdr  = AllocateZeroPool (SHARKY_GPT_SECTOR_SIZE);
+            UINT8 *Entries = AllocateZeroPool (EntriesBufSz);
+            BOOLEAN Switched = FALSE;
+            if (PrimHdr != NULL && BakHdr != NULL && Entries != NULL) {
+              for (UINTN I = 0; I < HandleCount; I++) {
+                EFI_BLOCK_IO_PROTOCOL *BlkIo = NULL;
+                if (EFI_ERROR (gBS->HandleProtocol (Handles[I], &gEfiBlockIoProtocolGuid, (VOID **)&BlkIo)) ||
+                    BlkIo == NULL || BlkIo->Media == NULL || !BlkIo->Media->MediaPresent ||
+                    BlkIo->Media->LogicalPartition || BlkIo->Media->BlockSize != SHARKY_GPT_SECTOR_SIZE ||
+                    BlkIo->Media->LastBlock < 32ULL) {
+                  continue;
+                }
+                if (EFI_ERROR (BlkIo->ReadBlocks (BlkIo, BlkIo->Media->MediaId, 1ULL, SHARKY_GPT_SECTOR_SIZE, PrimHdr))) {
+                  continue;
+                }
+                UINT32 Hsz = 0, Npe = 0;
+                UINT64 AltLba = 0, Pelba = 0;
+                if (!SharkyValidateGptPrimary (PrimHdr, NULL, &Hsz, &Npe, &AltLba, &Pelba)) {
+                  continue;
+                }
+                UINT64 EntryBlocks = (((UINT64)Npe * SHARKY_GPT_ENTRY_SIZE) + (SHARKY_GPT_SECTOR_SIZE - 1ULL)) / SHARKY_GPT_SECTOR_SIZE;
+                UINTN EntryBytes = (UINTN)(EntryBlocks * SHARKY_GPT_SECTOR_SIZE);
+                if (Pelba < 2ULL || Pelba + EntryBlocks > BlkIo->Media->LastBlock || EntryBytes > EntriesBufSz) {
+                  continue;
+                }
+                if (EFI_ERROR (BlkIo->ReadBlocks (BlkIo, BlkIo->Media->MediaId, Pelba, EntryBytes, Entries))) {
+                  continue;
+                }
+                if (!SharkyValidateGptPrimary (PrimHdr, Entries, &Hsz, &Npe, &AltLba, &Pelba)) {
+                  continue;
+                }
+                BOOLEAN BakValid = FALSE;
+                UINT64 BakPelba = 0ULL;
+                if (AltLba > Pelba + EntryBlocks && AltLba <= BlkIo->Media->LastBlock &&
+                    !EFI_ERROR (BlkIo->ReadBlocks (BlkIo, BlkIo->Media->MediaId, AltLba, SHARKY_GPT_SECTOR_SIZE, BakHdr))) {
+                  if (SharkyValidateGptBackup (BakHdr, AltLba, Pelba, EntryBlocks, Npe, &BakPelba)) {
+                    BakValid = TRUE;
+                  }
+                }
+                UINT32 Modified = SharkySwitchGptLunSlotInPlace (PrimHdr, Entries, Npe, BakValid ? BakHdr : NULL, SharkySlotA);
+                if (Modified == 0U) {
+                  continue;
+                }
+                (VOID)BlkIo->WriteBlocks (BlkIo, BlkIo->Media->MediaId, Pelba, EntryBytes, Entries);
+                (VOID)BlkIo->WriteBlocks (BlkIo, BlkIo->Media->MediaId, 1ULL, SHARKY_GPT_SECTOR_SIZE, PrimHdr);
+                if (BakValid) {
+                  (VOID)BlkIo->WriteBlocks (BlkIo, BlkIo->Media->MediaId, BakPelba, EntryBytes, Entries);
+                  (VOID)BlkIo->WriteBlocks (BlkIo, BlkIo->Media->MediaId, AltLba, SHARKY_GPT_SECTOR_SIZE, BakHdr);
+                }
+                BlkIo->FlushBlocks (BlkIo);
+                Switched = TRUE;
+              }
+            }
+            if (PrimHdr != NULL) { FreePool (PrimHdr); }
+            if (BakHdr != NULL)  { FreePool (BakHdr); }
+            if (Entries != NULL) { FreePool (Entries); }
+            FreePool (Handles);
+            if (Switched) {
+              UINTN UfsCount = 0;
+              EFI_HANDLE *UfsHandles = NULL;
+              if (!EFI_ERROR (gBS->LocateHandleBuffer (ByProtocol, &UfsCfgGuid, NULL, &UfsCount, &UfsHandles))) {
+                for (UINTN I = 0; I < UfsCount; I++) {
+                  SHENG_UFS_DEV_CFG *UfsCfg = NULL;
+                  if (!EFI_ERROR (gBS->HandleProtocol (UfsHandles[I], &UfsCfgGuid, (VOID **)&UfsCfg)) &&
+                      UfsCfg != NULL && UfsCfg->RwUfsAttribute != NULL) {
+                    UINT32 Val = 1U;
+                    UINT32 Sz = sizeof (UINT32);
+                    (VOID)UfsCfg->RwUfsAttribute (UfsCfg, FALSE, 0x00, 0, 0, (UINT8 *)&Val, &Sz);
+                    break;
+                  }
+                }
+                FreePool (UfsHandles);
+              }
+              UniXNULog ("menu: returned active slot B -> A (bBootLunEn=1)");
+            }
+          }
+          '''
+          replace_once(menu_c,
+                       "#define TICK_MS             100",
+                       "#define TICK_MS             100\n" + slot_helper)
+          replace_once(menu_c,
+                       "  UniXNUUiDrawFrame (Ui, Config);",
+                       "  if (RemainingMs == 0) {\n"
+                       "    ShengReturnActiveSlotToA ();\n"
+                       "    UniXNULog (\"menu: timeout 0, skip UI and boot default\");\n"
+                       "    return Config->DefaultIndex;\n"
+                       "  }\n\n"
+                       "  UniXNUUiDrawFrame (Ui, Config);")
           PYEOF
           python3 /tmp/patch_dualboot.py "$WS" "$DATA_GIB" "$LINUX_PART_BYTES"
       - name: Build boot.img and boot_init.img (auto data-reset=1)
@@ -187,11 +350,11 @@ workflows:
           from pathlib import Path
           p = Path("../UniXNU-sheng/board.toml")
           t = p.read_text()
-          old_t = '"timeout" = 10'
+          old_t = '"timeout" = 0'
           old_k = '"ci-mps=0", "fingerprint=1"]'
           assert t.count(old_t) == 1, f"timeout count={t.count(old_t)}"
           assert t.count(old_k) == 1, f"kargs count={t.count(old_k)}"
-          t = t.replace(old_t, '"timeout" = 1', 1)
+          t = t.replace(old_t, '"timeout" = 0', 1)
           t = t.replace(old_k, '"ci-mps=0", "fingerprint=1", "data-reset=1"]', 1)
           p.write_text(t)
           print("PATCHED board.toml for boot_init.img (data-reset=1)")
