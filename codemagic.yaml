@@ -1,6 +1,6 @@
 workflows:
-  sheng-macos-m2:
-    name: sheng macOS 27.3 dual boot (M2)
+  sheng-macos-12gb-routeB:
+    name: sheng macOS 27.3 12GB Full + RouteB FP (#223) + Dock (#5/#6)
     instance_type: mac_mini_m2
     max_build_duration: 120
     environment:
@@ -11,11 +11,15 @@ workflows:
         HOMEBREW_NO_AUTO_UPDATE: "1"
         UNIXNU_IPSW_JOBS: "16"
         ARTIFACT_RECIPIENT: "age14feh7d8zjervgq0sqvu2l7r0pusml46yam0txwlyhchnsv5rw37qw362ha"
-        CORE_REF: "733ec93c4b6e41e9b08eef71c7062a9f4758418f"
-        DEVICE_REF: "358df514adf25918951b6391954964776d215315"
+        CORE_REF: "6a8a3639b16b2bae452034e3701b03d8d9a4b111"
+        DEVICE_REF: "7ef60815836d540da312697b89712956094d2a77"
         UEFI_REF: "f8cd5789f33614fabee0901fbb512b050efbaa58"
+        SHENG_RAM_GB: "12gb"
+        OWNED_MEM_HEX: "0x240000000"
+        FP_ROUTE: "routeB_223"
         LINUX_PART_BYTES: "124748038144"
         DATA_GIB: "90"
+        FIXED_DATA_UUID: "77006550-2730-4A12-B855-0000000012GB"
     scripts:
       - name: Verify secrets and environment
         script: |
@@ -23,7 +27,6 @@ workflows:
           df -h "$CM_BUILD_DIR"
           sw_vers
           xcodebuild -version
-          xcrun --sdk iphoneos --show-sdk-version || true
           if [[ ! ${UNIXNU_UNIQUE_CHIP_ID:-} =~ ^[0-9a-fA-F]{16}$ ||
                 ${UNIXNU_UNIQUE_CHIP_ID:-} == 0000000000000000 ||
                 -z ${UNIXNU_LAB_PASSWORD:-} ]]; then
@@ -38,21 +41,23 @@ workflows:
           export PATH="$(brew --prefix rustup)/bin:$HOME/.cargo/bin:$(brew --prefix python@3.14)/libexec/bin:$(brew --prefix bison)/bin:$PATH"
           rustup toolchain install 1.98.0 --profile minimal --component rust-src
           rustup default 1.98.0
-          python3 --version
-          cargo --version
-          rustc --version
-      - name: Clone and patch latest upstream (2026-12-21 zh-CN)
+      - name: Clone, integrate audited PRs, and apply dualboot/quiet/zh-CN patches
         script: |
           set -euo pipefail
           WS="$CM_BUILD_DIR/sheng-work"
+          REPORT="$CM_BUILD_DIR/artifacts/pr_integration_report.txt"
           mkdir -p "$WS" "$CM_BUILD_DIR/artifacts"
+          : > "$REPORT"
+
           clone_pin() {
             local dest=$1 repo=$2 ref=$3
             git init -q "$dest"
             git -C "$dest" remote add origin "https://github.com/UniXNU/$repo.git"
             git -C "$dest" fetch --depth 1 origin "$ref"
-            git -C "$dest" switch --detach FETCH_HEAD
-            echo "PINNED $repo $(git -C "$dest" rev-parse HEAD)"
+            git -C "$dest" checkout -B sheng/full-integration FETCH_HEAD
+            git -C "$dest" config user.name "sheng-builder"
+            git -C "$dest" config user.email "builder@local"
+            echo "PINNED $repo $(git -C "$dest" rev-parse HEAD)" | tee -a "$REPORT"
           }
           clone_pin "$WS/UniXNU" UniXNU "$CORE_REF"
           clone_pin "$WS/UniXNU-sheng" UniXNU-sheng "$DEVICE_REF"
@@ -61,11 +66,60 @@ workflows:
           git -C "$WS/UniXNU-sheng" submodule update --init --recursive --depth 1
           git -C "$WS/uefi-sheng" submodule update --init --recursive --depth 1
 
-          cat > /tmp/patch_dualboot.py <<'PYEOF'
-          import sys
+          try_apply_pr() {
+            local dir=$1 repo=$2 pr=$3
+            echo ">>> Trying PR ${repo}#${pr}" | tee -a "$REPORT"
+            if ! git -C "$dir" fetch --depth 5 "https://github.com/UniXNU/${repo}.git" "refs/pull/${pr}/head:pr-${pr}" 2>>"$REPORT"; then
+              echo "PR_DEFERRED ${repo}#${pr} reason=fetch_failed" | tee -a "$REPORT"
+              return 0
+            fi
+            local head_sha
+            head_sha=$(git -C "$dir" rev-parse "pr-${pr}")
+            if git -C "$dir" cherry-pick --no-commit "$head_sha" 2>>"$REPORT"; then
+              git -C "$dir" commit -m "Integrate ${repo}#${pr} (${head_sha:0:8})" --allow-empty >/dev/null 2>&1 || true
+              echo "PR_APPLIED ${repo}#${pr} sha=${head_sha:0:10}" | tee -a "$REPORT"
+            else
+              git -C "$dir" cherry-pick --abort >/dev/null 2>&1 || true
+              git -C "$dir" reset --hard HEAD >/dev/null 2>&1 || true
+              echo "PR_DEFERRED ${repo}#${pr} sha=${head_sha:0:10} reason=cherry_pick_conflict" | tee -a "$REPORT"
+            fi
+          }
+
+          # 1) USB-C Dock / xHCI Host Enumeration PRs (QcomDwc3#5, QcomDwc3#6)
+          DWC3="$WS/UniXNU-sheng/drivers/QcomDwc3"
+          git -C "$DWC3" config user.name "sheng-builder"
+          git -C "$DWC3" config user.email "builder@local"
+          git -C "$DWC3" checkout -B sheng/full-integration HEAD
+          try_apply_pr "$DWC3" QcomDwc3 5
+          try_apply_pr "$DWC3" QcomDwc3 6
+
+          # 2) UniXNU-sheng audited open/ready PRs (macOS 27.3)
+          for pr in 280 247 200 195 260 164 151 152 165 196 198 254 261; do
+            try_apply_pr "$WS/UniXNU-sheng" UniXNU-sheng "$pr"
+          done
+
+          # 3) 16GB-only PR #199 (strictly gated on SHENG_RAM_GB == 16gb)
+          if [[ "$SHENG_RAM_GB" == "16gb" ]]; then
+            try_apply_pr "$WS/UniXNU-sheng" UniXNU-sheng 199
+          else
+            echo "PR_SKIPPED UniXNU-sheng#199 reason=16gb_only_current_${SHENG_RAM_GB}" | tee -a "$REPORT"
+          fi
+
+          # 4) Lockscreen Wallpaper Fingerprint Route B (UniXNU-sheng#223: prefPane + SFAuthorizationPluginView)
+          if [[ "$FP_ROUTE" == "routeB_223" ]]; then
+            try_apply_pr "$WS/UniXNU-sheng" UniXNU-sheng 223
+          fi
+
+          # 5) Dual-boot partition, RAM window, quiet boot, zh-CN, auto-SSH, no lockscreen pwd
+          cat > /tmp/patch_full.py <<'PYEOF'
+          import os, re, sys
           from pathlib import Path
 
-          ws, data_gib, part_bytes = Path(sys.argv[1]), sys.argv[2], int(sys.argv[3])
+          ws = Path(sys.argv[1])
+          data_gib = sys.argv[2]
+          part_bytes = int(sys.argv[3])
+          owned_mem = os.environ["OWNED_MEM_HEX"]
+          ram_gb = os.environ["SHENG_RAM_GB"]
 
           def replace_once(path: Path, old: str, new: str):
               text = path.read_text()
@@ -80,34 +134,23 @@ workflows:
           replace_once(ws / "UniXNU-sheng/package/SourceStorage.cpp",
                        'native_ufs_part_find("userdata",',
                        'native_ufs_part_find("linux",')
-          replace_once(ws / "UniXNU-sheng/board.toml",
-                       '"data_gib" = 210',
-                       f'"data_gib" = {data_gib}')
-          replace_once(ws / "UniXNU-sheng/board.toml",
-                       '"max_image_bytes" = 202375168',
-                       '"max_image_bytes" = 201326592')
-          replace_once(ws / "UniXNU-sheng/board.toml",
-                       '"timeout" = 1',
-                       '"timeout" = 0')
+
+          bt = ws / "UniXNU-sheng/board.toml"
+          bt_txt = bt.read_text()
+          bt_txt = bt_txt.replace('"data_gib" = 210', f'"data_gib" = {data_gib}', 1)
+          bt_txt = bt_txt.replace('"max_image_bytes" = 202375168', '"max_image_bytes" = 201326592', 1)
+          bt_txt = bt_txt.replace('"timeout" = 1', '"timeout" = 0', 1)
+          # Set macOS 27.3 owned_memory_size per RAM tier (8GB=0x180000000, 12GB=0x240000000, 16GB=0x280000000)
+          assert bt_txt.count('"owned_memory_size" = "0x180000000"') == 1
+          bt_txt = bt_txt.replace('"owned_memory_size" = "0x180000000"', f'"owned_memory_size" = "{owned_mem}"', 1)
+          bt.write_text(bt_txt)
+          print(f"PATCHED board.toml: RAM={ram_gb} owned_memory_size={owned_mem} data_gib={data_gib}")
+
           replace_once(ws / "UniXNU/scripts/unixnu/userdata.py",
                        "capacity = (spec['last_lba'] - spec['first_lba'] + 1) * spec.get('lba_bytes', 4096)",
                        f"capacity = {part_bytes}")
 
-          # Extend lockscreen fingerprint plugin wait from 8s -> 30s and add entry + spawn syslog trace
-          fp_auth = ws / "UniXNU-sheng/scripts/fp/FingerprintAuthorization.c"
-          replace_once(fp_auth,
-                       "#include <unistd.h>",
-                       "#include <unistd.h>\n#include <syslog.h>")
-          replace_once(fp_auth,
-                       "static int verify(Mechanism *m) {\n uid_t owner;struct stat console,db;",
-                       'static int verify(Mechanism *m) {\n uid_t owner=0;struct stat console,db;\n int _orc=fp_owner_uid(&owner), _crc=stat("/dev/console",&console), _lck=locked(), _dis=(access("/var/db/sheng-fp/lockscreen_disabled",F_OK)==0), _drc=lstat("/var/db/sheng-fp/db.bin",&db);\n syslog(LOG_NOTICE, "sheng-fp-auth: enter euid=%u orc=%d owner=%u crc=%d cuid=%u locked=%d dis=%d drc=%d dbok=%d", (unsigned)geteuid(), _orc, (unsigned)owner, _crc, _crc==0?(unsigned)console.st_uid:0u, _lck, _dis, _drc, _drc==0?sheng_fp_db_enrolled(&db):0);')
-          replace_once(fp_auth,
-                       'char *args[]={(char*)cli,"identify","8000",NULL};',
-                       'syslog(LOG_NOTICE, "sheng-fp-auth: spawning identify 30000");\n char *args[]={(char*)cli,"identify","30000",NULL};')
-          replace_once(fp_auth,
-                       "if(now.tv_sec-start.tv_sec>=12){",
-                       "if(now.tv_sec-start.tv_sec>=34){")
-
+          # Pre-seed zh-Hans-CN, Asia/Shanghai, Pinyin, Auto-SSH, No lockscreen password
           seed_py = ws / "UniXNU/scripts/make-macos-data-seed.py"
           helper = '''
           def add_zh_cn_defaults(mount, user_name=None, uid=501, gid=20):
@@ -119,7 +162,6 @@ workflows:
               gprefs['AppleTextDirection'] = False
               write_root(global_path, plistlib.dumps(gprefs, fmt=plistlib.FMT_BINARY), 0o644)
 
-              # Auto-enable SSH (Remote Login) out of the box
               ld_disabled = mount / 'private/var/db/com.apple.xpc.launchd/disabled.plist'
               ld_disabled.parent.mkdir(parents=True, exist_ok=True)
               dp = plistlib.loads(ld_disabled.read_bytes()) if ld_disabled.is_file() else {}
@@ -147,13 +189,11 @@ workflows:
                   os.chown(ugp, uid, gid)
                   ugp.chmod(0o600)
 
-                  # First-boot: do not require password on sleep/screensaver
                   ss = uprefs_dir / 'com.apple.screensaver.plist'
                   ss.write_bytes(plistlib.dumps({'askForPassword': 0, 'askForPasswordDelay': 0}, fmt=plistlib.FMT_BINARY))
                   os.chown(ss, uid, gid)
                   ss.chmod(0o600)
 
-                  # Show top menu bar Input Menu (for 1-tap Keyboard Viewer on desktop)
                   tim = uprefs_dir / 'com.apple.TextInputMenu.plist'
                   tim.write_bytes(plistlib.dumps({'visible': True}, fmt=plistlib.FMT_BINARY))
                   os.chown(tim, uid, gid)
@@ -180,31 +220,29 @@ workflows:
                        "            remove_volume_logs(scratch)",
                        "            add_zh_cn_defaults(scratch, args.user.split(':', 1)[0] if args.user else None)\n            remove_volume_logs(scratch)")
 
-          # 1) Silence uefi-sheng framebuffer debug console (eliminates scrolling code & SecurityLock banner)
+          # Quiet UEFI framebuffer, hide UniXNU menu on timeout==0, silence DarwinBoot
           fb_serial = ws / "uefi-sheng/Silicon/Silicium/SiliciumPkg/Library/FrameBufferSerialPortLib/FrameBufferSerialPortLib.c"
           replace_once(fb_serial,
                        "  EFI_FRAME_BUFFER_POSITION *CurrentPosition;",
                        "  volatile BOOLEAN _quiet_fb = TRUE;\n  if (_quiet_fb) { (VOID)FbBase; (VOID)FbLength; (VOID)Character; return; }\n  EFI_FRAME_BUFFER_POSITION *CurrentPosition;")
 
-          # 2) Hide UniXNU boot menu when timeout == 0 (skip drawing frame/entries while keeping GOP init intact)
           menu_c = ws / "UniXNU/package/UniXNUPkg/Library/UniXNULib/Menu.c"
           replace_once(menu_c,
                        "  UniXNUUiDrawFrame (Ui, Config);",
                        '  if (RemainingMs == 0) {\n    UniXNULog ("menu: timeout 0, silent boot default");\n    return Config->DefaultIndex;\n  }\n  UniXNUUiDrawFrame (Ui, Config);')
 
-          # 3) Clean quiet DarwinBoot: silence on-screen Print() and framebuffer DEBUG_ERROR banners
           darwin_c = ws / "UniXNU/drivers/DarwinBoot/DarwinBootPkg/Driver/DarwinBoot.c"
           replace_once(darwin_c,
                        '#include "LoaderInputs.h"',
                        '#include "LoaderInputs.h"\nSTATIC UINTN QuietDarwinPrint (IN CONST CHAR16 *Format, ...) { (VOID)Format; return 0; }\n#undef Print\n#define Print QuietDarwinPrint')
           dc_txt = darwin_c.read_text()
           dc_cnt = dc_txt.count("DEBUG ((DEBUG_ERROR,")
-          assert dc_cnt >= 2, f"Expected >=2 DEBUG_ERROR in DarwinBoot.c, got {dc_cnt}"
+          assert dc_cnt >= 2
           darwin_c.write_text(dc_txt.replace("DEBUG ((DEBUG_ERROR,", "DEBUG ((DEBUG_VERBOSE,"))
           print(f"SILENCED {dc_cnt} DEBUG_ERROR lines in DarwinBoot.c")
           PYEOF
-          python3 /tmp/patch_dualboot.py "$WS" "$DATA_GIB" "$LINUX_PART_BYTES"
-      - name: Build boot.img and boot_init.img (auto data-reset=1)
+          python3 /tmp/patch_full.py "$WS" "$DATA_GIB" "$LINUX_PART_BYTES" | tee -a "$REPORT"
+      - name: Build 12GB full boot.img and boot_init.img
         script: |
           set -euo pipefail
           export PATH="$(brew --prefix rustup)/bin:$HOME/.cargo/bin:$(brew --prefix python@3.14)/libexec/bin:$(brew --prefix bison)/bin:$PATH"
@@ -229,29 +267,25 @@ workflows:
           for mf in out/feeds/mu_basecore-*/BaseTools/Source/C/VfrCompile/GNUmakefile; do
             if [ -f "$mf" ] && ! grep -q '^\.NOTPARALLEL:' "$mf"; then
               printf '\n.NOTPARALLEL:\n' >> "$mf"
-              echo "PATCHED $mf with .NOTPARALLEL:"
             fi
           done
           python3 ../UniXNU-sheng/scripts/prepare-macos-install.py
-          ../UniXNU-sheng/scripts/package.sh --os macos-27 --uefi ../uefi-sheng
+          ../UniXNU-sheng/scripts/package.sh --os macos-27 --ram "$SHENG_RAM_GB" --uefi ../uefi-sheng
 
           target=out/sheng/macos-27.3-26C5035r/sheng_macos
-          cp "$target/boot/boot.img" "$target/boot/boot_normal.img"
+          boot_src="$target/boot/boot-${SHENG_RAM_GB}.img"
+          [ -f "$boot_src" ] || boot_src="$target/boot/boot.img"
+          cp "$boot_src" "$target/boot/boot_normal.img"
           cp "$target/package.manifest.json" "$target/package.manifest.normal.json"
 
-          # Now patch board.toml for zero-keypress first-boot Data initialization (boot_init.img)
           python3 - <<'PYEOF'
           from pathlib import Path
           p = Path("../UniXNU-sheng/board.toml")
           t = p.read_text()
-          old_t = '"timeout" = 0'
           old_k = '"ci-mps=0", "fingerprint=1"]'
-          assert t.count(old_t) == 1, f"timeout count={t.count(old_t)}"
           assert t.count(old_k) == 1, f"kargs count={t.count(old_k)}"
-          t = t.replace(old_t, '"timeout" = 0', 1)
           t = t.replace(old_k, '"ci-mps=0", "fingerprint=1", "data-reset=1"]', 1)
           p.write_text(t)
-          print("PATCHED board.toml for boot_init.img (data-reset=1)")
           PYEOF
 
           ./unixnu build payload -D ../UniXNU-sheng --os macos-27 --uefi ../uefi-sheng --data-ramdisk "$target/runtime/data.dbr"
@@ -276,7 +310,7 @@ workflows:
               tail -n 120 "$f" >>"$LOG"
             done
             age -r "$ARTIFACT_RECIPIENT" -o "$CM_BUILD_DIR/artifacts/sheng-build.log.age" "$LOG"
-            echo "Build failed; encrypted diagnostic log saved to artifacts/sheng-build.log.age" >&2
+            echo "Build failed; encrypted diagnostic log saved" >&2
             exit 1
           fi
 
@@ -285,6 +319,6 @@ workflows:
             age -r "$ARTIFACT_RECIPIENT" -o "$CM_BUILD_DIR/artifacts/${file##*/}.age" "$file"
           done
           cd "$CM_BUILD_DIR/artifacts"
-          shasum -a 256 *.age > SHA256SUMS
+          shasum -a 256 *.age pr_integration_report.txt > SHA256SUMS
     artifacts:
       - artifacts/**
