@@ -70,90 +70,116 @@ workflows:
           git -C "$WS/UniXNU-sheng" submodule update --init --recursive --depth 1
           git -C "$WS/uefi-sheng" submodule update --init --recursive --depth 1
 
+          cat > /tmp/filter_pr_diff.py <<'PYF'
+          import sys
+          raw = sys.stdin.read()
+          out = []
+          skip = False
+          for line in raw.splitlines(True):
+              if line.startswith('diff --git '):
+                  parts = line.strip().split()
+                  bpath = parts[-1][2:] if len(parts) >= 4 and parts[-1].startswith('b/') else ''
+                  skip = (bpath == 'porting.toml' or bpath.startswith('reports/') or bpath.endswith('.md'))
+              if not skip:
+                  out.append(line)
+          sys.stdout.write(''.join(out))
+          PYF
+
           try_apply_pr() {
             local dir=$1 repo=$2 pr=$3 required=${4:-0}
             echo ">>> Trying PR ${repo}#${pr}" | tee -a "$REPORT"
-            if ! git -C "$dir" fetch --depth 10 "https://github.com/UniXNU/${repo}.git" "refs/pull/${pr}/head:pr-${pr}" 2>>"$REPORT"; then
-              echo "PR_DEFERRED ${repo}#${pr} reason=fetch_failed" | tee -a "$REPORT"
+            local patch="/tmp/pr_${repo}_${pr}.patch"
+            if ! curl -fsSL --retry 2 "https://github.com/UniXNU/${repo}/pull/${pr}.diff" | python3 /tmp/filter_pr_diff.py > "$patch"; then
+              echo "PR_DEFERRED ${repo}#${pr} reason=diff_fetch_failed" | tee -a "$REPORT"
               [[ "$required" == "1" ]] && exit 1
               return 0
             fi
-            local head_sha
-            head_sha=$(git -C "$dir" rev-parse "pr-${pr}")
-            if git -C "$dir" cherry-pick --no-commit "$head_sha" 2>>"$REPORT"; then
-              git -C "$dir" commit -m "Integrate ${repo}#${pr} (${head_sha:0:8})" --allow-empty >/dev/null 2>&1 || true
-              echo "PR_APPLIED ${repo}#${pr} sha=${head_sha:0:10}" | tee -a "$REPORT"
+            if [[ ! -s "$patch" ]]; then
+              echo "PR_SKIPPED ${repo}#${pr} reason=docs_only_empty_code_diff" | tee -a "$REPORT"
+              [[ "$required" == "1" ]] && exit 1
               return 0
             fi
-            local unmerged non_doc=0 f
-            unmerged=$(git -C "$dir" diff --name-only --diff-filter=U || true)
-            if [[ -n "$unmerged" ]]; then
-              while IFS= read -r f; do
-                [[ -z "$f" ]] && continue
-                case "$f" in
-                  porting.toml|reports/*|*.md) ;;
-                  *) non_doc=1 ;;
-                esac
-              done <<< "$unmerged"
-              if [[ "$non_doc" == "0" ]]; then
-                while IFS= read -r f; do
-                  [[ -z "$f" ]] && continue
-                  if git -C "$dir" cat-file -e "HEAD:$f" 2>/dev/null; then
-                    git -C "$dir" checkout --ours -- "$f"
-                    git -C "$dir" add -- "$f"
-                  else
-                    git -C "$dir" rm -f -- "$f" >/dev/null 2>&1 || rm -f "$dir/$f"
-                  fi
-                done <<< "$unmerged"
-                git -C "$dir" commit -m "Integrate ${repo}#${pr} (${head_sha:0:8}, docs ours)" --allow-empty >/dev/null 2>&1 || true
-                echo "PR_APPLIED ${repo}#${pr} sha=${head_sha:0:10} note=resolved_docs_only" | tee -a "$REPORT"
-                return 0
-              fi
+            if git -C "$dir" apply --3way --whitespace=nowarn "$patch" 2>>"$REPORT"; then
+              git -C "$dir" add -A
+              git -C "$dir" commit -m "Integrate ${repo}#${pr} (full PR diff)" --allow-empty >/dev/null 2>&1 || true
+              echo "PR_APPLIED ${repo}#${pr} bytes=$(wc -c < "$patch")" | tee -a "$REPORT"
+              return 0
             fi
-            git -C "$dir" cherry-pick --abort >/dev/null 2>&1 || true
             git -C "$dir" reset --hard HEAD >/dev/null 2>&1 || true
-            echo "PR_DEFERRED ${repo}#${pr} sha=${head_sha:0:10} reason=cherry_pick_conflict" | tee -a "$REPORT"
+            git -C "$dir" clean -fd >/dev/null 2>&1 || true
+            echo "PR_DEFERRED ${repo}#${pr} reason=apply_conflict" | tee -a "$REPORT"
             [[ "$required" == "1" ]] && exit 1
             return 0
           }
 
-          # 1) USB-C Dock / xHCI (QcomDwc3#6 verified on 12GB real hardware: 2.4G KB/Mouse working!)
-          DWC3="$WS/UniXNU-sheng/drivers/QcomDwc3"
-          git -C "$DWC3" config user.name "sheng-builder"
-          git -C "$DWC3" config user.email "builder@local"
-          git -C "$DWC3" checkout -B sheng/full-integration HEAD
-          try_apply_pr "$DWC3" QcomDwc3 6
+          prep_sub() {
+            local d=$1
+            [ -d "$d/.git" ] || [ -f "$d/.git" ] || return 1
+            git -C "$d" config user.name "sheng-builder"
+            git -C "$d" config user.email "builder@local"
+            git -C "$d" checkout -B sheng/full-integration HEAD >/dev/null 2>&1 || true
+          }
 
-          # 2) UniXNU-sheng audited open/ready PRs (macOS 27.3)
-          for pr in 280 247 200 260 164 165 196; do
+          # 1) Core UniXNU performance / crypto / charge-limit / stability PRs
+          for pr in 380 427 387 388 391 372 373 389 390 393 405; do
+            try_apply_pr "$WS/UniXNU" UniXNU "$pr"
+          done
+
+          # 2) Submodule drivers: UFS 4.0 MCQ, GPU Metal/ShaderCache/Leak, Touch, Display, AV1, USB-C Dock, Wi-Fi
+          if prep_sub "$WS/UniXNU-sheng/drivers/QcomDwc3"; then
+            try_apply_pr "$WS/UniXNU-sheng/drivers/QcomDwc3" QcomDwc3 6
+          fi
+          if prep_sub "$WS/UniXNU-sheng/drivers/ShengUfs"; then
+            try_apply_pr "$WS/UniXNU-sheng/drivers/ShengUfs" ShengUfs 17
+          fi
+          if prep_sub "$WS/UniXNU-sheng/drivers/ShengNovatekTouch"; then
+            try_apply_pr "$WS/UniXNU-sheng/drivers/ShengNovatekTouch" ShengNovatekTouch 6
+          fi
+          if prep_sub "$WS/UniXNU-sheng/drivers/ShengHidInput"; then
+            try_apply_pr "$WS/UniXNU-sheng/drivers/ShengHidInput" ShengHidInput 8
+          fi
+          if prep_sub "$WS/UniXNU-sheng/drivers/QcomIris"; then
+            try_apply_pr "$WS/UniXNU-sheng/drivers/QcomIris" QcomIris 4
+          fi
+          if prep_sub "$WS/UniXNU-sheng/drivers/Ath12kWifi"; then
+            try_apply_pr "$WS/UniXNU-sheng/drivers/Ath12kWifi" Ath12kWifi 14
+          fi
+          for sub_spec in \
+            "$WS/UniXNU/drivers/GopFramebuffer:GopFramebuffer:20,21" \
+            "$WS/UniXNU/drivers/Adreno740:Adreno740:35" \
+            "$WS/UniXNU/drivers/AdrenoMetal:AdrenoMetal:89,90,85,86,87,88" \
+            "$WS/UniXNU/drivers/NativeMetal:NativeMetal:100,92,89,108" \
+            "$WS/UniXNU/drivers/DarwinBoot:DarwinBoot:9" \
+            "$WS/UniXNU/drivers/RamBlock:RamBlock:8,9"; do
+            IFS=':' read -r sdir srepo sprs <<< "$sub_spec"
+            if prep_sub "$sdir"; then
+              IFS=',' read -ra pr_arr <<< "$sprs"
+              for pr in "${pr_arr[@]}"; do
+                try_apply_pr "$sdir" "$srepo" "$pr"
+              done
+            fi
+          done
+
+          # 3) UniXNU-sheng audited open PRs (macOS 27.3)
+          for pr in 294 291 280 247 200 260 164 165 196; do
             try_apply_pr "$WS/UniXNU-sheng" UniXNU-sheng "$pr"
           done
 
-          # 3) 16GB-only PR #199 (strictly gated on SHENG_RAM_GB == 16gb)
+          # 4) 16GB-only PR #199 (strictly gated on SHENG_RAM_GB == 16gb)
           if [[ "$SHENG_RAM_GB" == "16gb" ]]; then
             try_apply_pr "$WS/UniXNU-sheng" UniXNU-sheng 199
           else
             echo "PR_SKIPPED UniXNU-sheng#199 reason=16gb_only_current_${SHENG_RAM_GB}" | tee -a "$REPORT"
           fi
 
-          # 4) Lockscreen Wallpaper Fingerprint Route B (UniXNU-sheng#223 FULL multi-commit diff) - REQUIRED
+          # 5) Lockscreen Wallpaper Fingerprint Route B (UniXNU-sheng#223 FULL multi-commit diff) - REQUIRED
           if [[ "$FP_ROUTE" == "routeB_223" ]]; then
-            echo ">>> Applying FULL multi-commit PR UniXNU-sheng#223 (969ce47b8d..ee39939c25)" | tee -a "$REPORT"
-            git -C "$WS/UniXNU-sheng" fetch --depth 50 origin 969ce47b8d refs/pull/223/head:pr-223 2>>"$REPORT"
-            git -C "$WS/UniXNU-sheng" diff 969ce47b8d..pr-223 -- . ':!porting.toml' ':!reports/*' > /tmp/pr223_full.patch
-            echo "PR223_PATCH_BYTES=$(wc -c < /tmp/pr223_full.patch)" | tee -a "$REPORT"
-            if ! git -C "$WS/UniXNU-sheng" apply --3way /tmp/pr223_full.patch 2>>"$REPORT"; then
-              echo "PR_FAILED UniXNU-sheng#223 reason=full_diff_apply_conflict" | tee -a "$REPORT"
-              git -C "$WS/UniXNU-sheng" status --short | tee -a "$REPORT"
-              exit 1
-            fi
-            git -C "$WS/UniXNU-sheng" add -A
-            git -C "$WS/UniXNU-sheng" commit -m "Integrate UniXNU-sheng#223 full multi-commit (SFAuthorizationPluginView + prefPane)" >/dev/null
+            try_apply_pr "$WS/UniXNU-sheng" UniXNU-sheng 223 1
             if ! grep -rq "SFAuthorizationPluginView" "$WS/UniXNU-sheng"; then
               echo "ERROR: SFAuthorizationPluginView missing after applying #223!" | tee -a "$REPORT"
               exit 1
             fi
-            echo "PR_APPLIED UniXNU-sheng#223 sha=969ce47b8d..ee39939c25 verified=SFAuthorizationPluginView_present" | tee -a "$REPORT"
+            echo "PR223_VERIFIED SFAuthorizationPluginView=present" | tee -a "$REPORT"
           fi
 
           # 5) Dual-boot partition, RAM window, quiet boot, zh-CN, auto-SSH, no lockscreen pwd
@@ -186,6 +212,8 @@ workflows:
           bt_txt = bt_txt.replace('"data_gib" = 210', f'"data_gib" = {data_gib}', 1)
           bt_txt = bt_txt.replace('"max_image_bytes" = 202375168', '"max_image_bytes" = 201326592', 1)
           bt_txt = bt_txt.replace('"timeout" = 1', '"timeout" = 0', 1)
+          # Disable aks-keybag=1 (per huanmeng HANDOFF L142: breaks keychain/Apple ID login with -25291)
+          bt_txt = bt_txt.replace('"aks-keybag=1"', '"aks-keybag=0"')
           # Set macOS 27.3 owned_memory_size per RAM tier (8GB=0x180000000, 12GB=0x240000000, 16GB=0x280000000)
           assert bt_txt.count('"owned_memory_size" = "0x180000000"') == 1
           bt_txt = bt_txt.replace('"owned_memory_size" = "0x180000000"', f'"owned_memory_size" = "{owned_mem}"', 1)
