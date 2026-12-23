@@ -67,10 +67,11 @@ workflows:
           git -C "$WS/uefi-sheng" submodule update --init --recursive --depth 1
 
           try_apply_pr() {
-            local dir=$1 repo=$2 pr=$3
+            local dir=$1 repo=$2 pr=$3 required=${4:-0}
             echo ">>> Trying PR ${repo}#${pr}" | tee -a "$REPORT"
-            if ! git -C "$dir" fetch --depth 5 "https://github.com/UniXNU/${repo}.git" "refs/pull/${pr}/head:pr-${pr}" 2>>"$REPORT"; then
+            if ! git -C "$dir" fetch --depth 10 "https://github.com/UniXNU/${repo}.git" "refs/pull/${pr}/head:pr-${pr}" 2>>"$REPORT"; then
               echo "PR_DEFERRED ${repo}#${pr} reason=fetch_failed" | tee -a "$REPORT"
+              [[ "$required" == "1" ]] && exit 1
               return 0
             fi
             local head_sha
@@ -78,23 +79,52 @@ workflows:
             if git -C "$dir" cherry-pick --no-commit "$head_sha" 2>>"$REPORT"; then
               git -C "$dir" commit -m "Integrate ${repo}#${pr} (${head_sha:0:8})" --allow-empty >/dev/null 2>&1 || true
               echo "PR_APPLIED ${repo}#${pr} sha=${head_sha:0:10}" | tee -a "$REPORT"
-            else
-              git -C "$dir" cherry-pick --abort >/dev/null 2>&1 || true
-              git -C "$dir" reset --hard HEAD >/dev/null 2>&1 || true
-              echo "PR_DEFERRED ${repo}#${pr} sha=${head_sha:0:10} reason=cherry_pick_conflict" | tee -a "$REPORT"
+              return 0
             fi
+            local unmerged non_doc=0 f
+            unmerged=$(git -C "$dir" diff --name-only --diff-filter=U || true)
+            if [[ -n "$unmerged" ]]; then
+              while IFS= read -r f; do
+                [[ -z "$f" ]] && continue
+                case "$f" in
+                  porting.toml|reports/*|*.md) ;;
+                  *) non_doc=1 ;;
+                esac
+              done <<< "$unmerged"
+              if [[ "$non_doc" == "0" ]]; then
+                while IFS= read -r f; do
+                  [[ -z "$f" ]] && continue
+                  if git -C "$dir" cat-file -e "HEAD:$f" 2>/dev/null; then
+                    git -C "$dir" checkout --ours -- "$f"
+                    git -C "$dir" add -- "$f"
+                  else
+                    git -C "$dir" rm -f -- "$f" >/dev/null 2>&1 || rm -f "$dir/$f"
+                  fi
+                done <<< "$unmerged"
+                git -C "$dir" commit -m "Integrate ${repo}#${pr} (${head_sha:0:8}, docs ours)" --allow-empty >/dev/null 2>&1 || true
+                echo "PR_APPLIED ${repo}#${pr} sha=${head_sha:0:10} note=resolved_docs_only" | tee -a "$REPORT"
+                return 0
+              fi
+            fi
+            git -C "$dir" cherry-pick --abort >/dev/null 2>&1 || true
+            git -C "$dir" reset --hard HEAD >/dev/null 2>&1 || true
+            echo "PR_DEFERRED ${repo}#${pr} sha=${head_sha:0:10} reason=cherry_pick_conflict" | tee -a "$REPORT"
+            [[ "$required" == "1" ]] && exit 1
+            return 0
           }
 
-          # 1) USB-C Dock / xHCI Host Enumeration PRs (QcomDwc3#5, QcomDwc3#6)
+          # 1) USB-C Dock / xHCI Host Enumeration PRs (QcomDwc3#6, #2, #5)
           DWC3="$WS/UniXNU-sheng/drivers/QcomDwc3"
           git -C "$DWC3" config user.name "sheng-builder"
           git -C "$DWC3" config user.email "builder@local"
           git -C "$DWC3" checkout -B sheng/full-integration HEAD
-          try_apply_pr "$DWC3" QcomDwc3 5
           try_apply_pr "$DWC3" QcomDwc3 6
+          try_apply_pr "$DWC3" QcomDwc3 2
+          try_apply_pr "$DWC3" QcomDwc3 5
 
           # 2) UniXNU-sheng audited open/ready PRs (macOS 27.3)
-          for pr in 280 247 200 195 260 164 151 152 165 196 198 254 261; do
+          # Note: #261 (802.1X Enterprise Wi-Fi) omitted because it requires Ath12kWifi#24 (_nw_wifi_set_pmk)
+          for pr in 280 247 200 260 164 165 196; do
             try_apply_pr "$WS/UniXNU-sheng" UniXNU-sheng "$pr"
           done
 
@@ -105,9 +135,9 @@ workflows:
             echo "PR_SKIPPED UniXNU-sheng#199 reason=16gb_only_current_${SHENG_RAM_GB}" | tee -a "$REPORT"
           fi
 
-          # 4) Lockscreen Wallpaper Fingerprint Route B (UniXNU-sheng#223: prefPane + SFAuthorizationPluginView)
+          # 4) Lockscreen Wallpaper Fingerprint Route B (UniXNU-sheng#223: prefPane + SFAuthorizationPluginView) - REQUIRED
           if [[ "$FP_ROUTE" == "routeB_223" ]]; then
-            try_apply_pr "$WS/UniXNU-sheng" UniXNU-sheng 223
+            try_apply_pr "$WS/UniXNU-sheng" UniXNU-sheng 223 1
           fi
 
           # 5) Dual-boot partition, RAM window, quiet boot, zh-CN, auto-SSH, no lockscreen pwd
@@ -279,12 +309,13 @@ workflows:
           cp "$target/package.manifest.json" "$target/package.manifest.normal.json"
 
           python3 - <<'PYEOF'
+          import re
           from pathlib import Path
           p = Path("../UniXNU-sheng/board.toml")
           t = p.read_text()
-          old_k = '"ci-mps=0", "fingerprint=1"]'
-          assert t.count(old_k) == 1, f"kargs count={t.count(old_k)}"
-          t = t.replace(old_k, '"ci-mps=0", "fingerprint=1", "data-reset=1"]', 1)
+          m = re.search(r'("fingerprint=1")(\s*\])', t)
+          assert m, "fingerprint=1 boot arg not found in board.toml"
+          t = t[:m.start()] + m.group(1) + ', "data-reset=1"' + m.group(2) + t[m.end():]
           p.write_text(t)
           PYEOF
 
