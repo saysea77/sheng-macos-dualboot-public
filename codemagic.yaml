@@ -3,6 +3,10 @@ workflows:
     name: sheng macOS 27.3 12GB Full + RouteB FP (#223) + Dock (#5/#6)
     instance_type: mac_mini_m2
     max_build_duration: 120
+    cache:
+      cache_paths:
+        - $HOME/Library/Caches/Homebrew
+        - $CM_BUILD_DIR/sheng-work/UniXNU/.cache
     environment:
       xcode: latest
       groups:
@@ -113,17 +117,14 @@ workflows:
             return 0
           }
 
-          # 1) USB-C Dock / xHCI Host Enumeration PRs (QcomDwc3#6, #2, #5)
+          # 1) USB-C Dock / xHCI (QcomDwc3#6 verified on 12GB real hardware: 2.4G KB/Mouse working!)
           DWC3="$WS/UniXNU-sheng/drivers/QcomDwc3"
           git -C "$DWC3" config user.name "sheng-builder"
           git -C "$DWC3" config user.email "builder@local"
           git -C "$DWC3" checkout -B sheng/full-integration HEAD
           try_apply_pr "$DWC3" QcomDwc3 6
-          try_apply_pr "$DWC3" QcomDwc3 2
-          try_apply_pr "$DWC3" QcomDwc3 5
 
           # 2) UniXNU-sheng audited open/ready PRs (macOS 27.3)
-          # Note: #261 (802.1X Enterprise Wi-Fi) omitted because it requires Ath12kWifi#24 (_nw_wifi_set_pmk)
           for pr in 280 247 200 260 164 165 196; do
             try_apply_pr "$WS/UniXNU-sheng" UniXNU-sheng "$pr"
           done
@@ -135,9 +136,24 @@ workflows:
             echo "PR_SKIPPED UniXNU-sheng#199 reason=16gb_only_current_${SHENG_RAM_GB}" | tee -a "$REPORT"
           fi
 
-          # 4) Lockscreen Wallpaper Fingerprint Route B (UniXNU-sheng#223: prefPane + SFAuthorizationPluginView) - REQUIRED
+          # 4) Lockscreen Wallpaper Fingerprint Route B (UniXNU-sheng#223 FULL multi-commit diff) - REQUIRED
           if [[ "$FP_ROUTE" == "routeB_223" ]]; then
-            try_apply_pr "$WS/UniXNU-sheng" UniXNU-sheng 223 1
+            echo ">>> Applying FULL multi-commit PR UniXNU-sheng#223 (969ce47b8d..ee39939c25)" | tee -a "$REPORT"
+            git -C "$WS/UniXNU-sheng" fetch --depth 50 origin 969ce47b8d refs/pull/223/head:pr-223 2>>"$REPORT"
+            git -C "$WS/UniXNU-sheng" diff 969ce47b8d..pr-223 -- . ':!porting.toml' ':!reports/*' > /tmp/pr223_full.patch
+            echo "PR223_PATCH_BYTES=$(wc -c < /tmp/pr223_full.patch)" | tee -a "$REPORT"
+            if ! git -C "$WS/UniXNU-sheng" apply --3way /tmp/pr223_full.patch 2>>"$REPORT"; then
+              echo "PR_FAILED UniXNU-sheng#223 reason=full_diff_apply_conflict" | tee -a "$REPORT"
+              git -C "$WS/UniXNU-sheng" status --short | tee -a "$REPORT"
+              exit 1
+            fi
+            git -C "$WS/UniXNU-sheng" add -A
+            git -C "$WS/UniXNU-sheng" commit -m "Integrate UniXNU-sheng#223 full multi-commit (SFAuthorizationPluginView + prefPane)" >/dev/null
+            if ! grep -rq "SFAuthorizationPluginView" "$WS/UniXNU-sheng"; then
+              echo "ERROR: SFAuthorizationPluginView missing after applying #223!" | tee -a "$REPORT"
+              exit 1
+            fi
+            echo "PR_APPLIED UniXNU-sheng#223 sha=969ce47b8d..ee39939c25 verified=SFAuthorizationPluginView_present" | tee -a "$REPORT"
           fi
 
           # 5) Dual-boot partition, RAM window, quiet boot, zh-CN, auto-SSH, no lockscreen pwd
